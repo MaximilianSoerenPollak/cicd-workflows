@@ -57,8 +57,11 @@ have read access to `qnx_sdp_pkg` as well as any other private dependencies.
 ## Run QNX checks on pull requests
 
 Use this setup to run QNX checks on internal and fork PRs. Internal PRs run
-automatically; fork PRs require approval by a committer before code runs with
-QNX credentials. A merge queue and PR labels are optional.
+automatically on `pull_request`; Dependabot PRs use `pull_request_target`,
+because Dependabot receives no Actions secrets on `pull_request`. Fork PRs run
+on `pull_request_target`, which provides the QNX credentials, and require
+approval by a committer before their code runs. A merge queue and PR labels are
+optional.
 
 ### Configure fork approval with Otterdog
 
@@ -82,9 +85,25 @@ reviews. The configuration matches the organization's
 [existing QNX environments](https://github.com/eclipse-score/.eclipsefdn/blob/main/otterdog/eclipse-score.jsonnet).
 
 Store `SCORE_QNX_LICENSE`, `SCORE_QNX_USER` and `SCORE_QNX_PASSWORD` as repository
-or organization secrets. Secrets stored only on `workflow-approval` are not
-available to the build. See [Set up QNX and virtual machines](#set-up-qnx-and-virtual-machines)
-for the license format and VM setup.
+or organization secrets, so the caller can forward them for every event. Keep
+`workflow-approval` free of secrets: approved fork builds run in this environment,
+and its secrets take precedence over secrets forwarded by the caller. See
+[Set up QNX and virtual machines](#set-up-qnx-and-virtual-machines) for the
+license format and VM setup.
+
+### Allow `pull_request_target` for the caller
+
+Since December 2, 2026, GitHub blocks `pull_request_target` in public
+repositories unless an Actions event policy allows it. Allow it only for the QNX
+caller workflow, using workflow file targeting; see
+[Control workflow execution](https://docs.github.com/actions/how-tos/administer/control-workflow-execution).
+Event policies are allowlists, so keep every other event the caller uses, such
+as `pull_request`, `merge_group` and `workflow_dispatch`, in the same policy.
+Do not restrict the rule's actors, or include external contributors and
+`dependabot[bot]`, so fork and Dependabot PRs can start their runs. Without
+an applicable policy, blocked runs do not execute: fork and Dependabot PRs get
+no QNX build, and every PR can show a failed `pull_request_target` run. The
+policy does not replace fork approval.
 
 ### Call the workflow
 
@@ -96,6 +115,8 @@ the full commit SHA of the reviewed workflow version.
 name: QNX checks
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened]
   pull_request_target:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -104,13 +125,21 @@ permissions:
   contents: read
 
 # A new PR revision cancels pending approval or execution of the previous one.
+# Each PR event has its own group so the skipped event cannot cancel the other.
 concurrency:
-  group: qnx-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: qnx-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   qnx:
-    # Fork PRs require environment approval; internal PRs run automatically.
+    # Internal PRs run on pull_request. Fork PRs need approval and PRs opened by
+    # Dependabot receive no Actions secrets on pull_request, so both run on
+    # pull_request_target. The other PR event skips this job.
+    if: >-
+      !github.event.pull_request ||
+      (github.event_name == 'pull_request_target') ==
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+       github.event.pull_request.user.login == 'dependabot[bot]')
     uses: eclipse-score/cicd-workflows/.github/workflows/bazel.yml@<sha>
     with:
       setup-qnx-sdp: true
@@ -124,17 +153,30 @@ jobs:
       qnx-password: ${{ secrets.SCORE_QNX_PASSWORD }}
 ```
 
-For a fork PR, open the pending `approval` job and review the linked commit,
+For a fork PR, open the pending `Bazel` job and review the linked commit,
 including its Bazel rules and QNX credential helper, before approving execution.
-Rejection or cancellation leaves the build skipped. Each new PR revision needs
-approval again. Internal PRs run without this additional approval.
+Rejection or cancellation stops the job before it starts. Each new PR revision
+needs approval again. Internal PRs run without this additional approval.
 
-The workflow tests the exact PR head commit recorded in the triggering event.
-Rerunning an older run still tests that older commit. Keep ordinary
-`pull_request` checks to test the PR's merge revision; `pull_request_target`
-checks the head commit and reports in the base context. QNX fork checks require
-`pull_request_target`; using `pull_request` for them fails with an explanation.
-`pull_request_target` is supported only with `setup-qnx-sdp: true`.
+Every PR shows one skipped `qnx` check for the event that does not apply to it.
+Internal PRs test the PR's merge revision on `pull_request`. Dependabot and fork
+PRs test the exact head commit recorded in the `pull_request_target` event and
+report in the base context; rerunning an older run still tests that older commit.
+QNX fork checks require `pull_request_target`; using `pull_request` for them
+fails with an explanation. `pull_request_target` is supported only with
+`setup-qnx-sdp: true`.
+
+Dependabot PRs run with QNX credentials and without approval, as with any
+`pull_request_target` setup. This trusts dependency updates from Dependabot like
+internal branches, although GitHub withholds Actions secrets from them on
+`pull_request`. The condition routes by PR author, so maintainer pushes and
+labels on a Dependabot PR also use `pull_request_target`.
+
+GitHub reads `pull_request_target` workflows from the default branch, but
+`pull_request` workflows from the PR's merge revision. When an existing caller
+runs internal PRs on `pull_request_target`, add the new caller to every active
+release branch before switching the default branch. Otherwise internal PRs
+targeting a release branch with the old caller get no QNX check.
 
 ### Start QNX checks manually (optional)
 
@@ -168,6 +210,8 @@ Also extend the caller's PR event types so label changes trigger a new run:
 
 ```yaml
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 ```
@@ -184,21 +228,24 @@ additional token permission is needed. Pushes, manual dispatches and merge group
 run independently of the filter when their triggers are configured.
 
 This input implements one policy: automatic internal checks and optional fork
-checks. To make internal PR checks opt-in too, add this condition to the calling
-`qnx` job and keep the `labeled` and `unlabeled` triggers:
+checks. To make internal PR checks opt-in too, extend the calling `qnx` job's
+condition and keep the `labeled` and `unlabeled` triggers:
 
 ```yaml
 jobs:
   qnx:
     # Labels select all early PR checks; queue and manual runs always execute.
     if: >-
-      github.event_name != 'pull_request_target' ||
+      !github.event.pull_request ||
+      (github.event_name == 'pull_request_target') ==
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+       github.event.pull_request.user.login == 'dependabot[bot]') &&
       contains(github.event.pull_request.labels.*.name, 'test-qnx')
     # Keep uses, with and secrets from the QNX example above.
 ```
 
-With label filtering enabled, unselected PR builds are skipped. Rejected fork
-approval also leaves the build skipped. GitHub accepts skipped jobs as satisfied
+With label filtering enabled, unselected PR builds are skipped. GitHub accepts
+skipped jobs as satisfied
 required checks, so requiring `Bazel` does not enforce an early build on every
 PR. In a merge queue, QNX runs regardless of labels; configure its `Bazel` check
 as required so the build must succeed before merging.
@@ -209,6 +256,8 @@ To validate queued changes with QNX, add `merge_group` to the caller's triggers:
 
 ```yaml
 on:
+  pull_request:
+    types: [opened, synchronize, reopened]
   pull_request_target:
     types: [opened, synchronize, reopened]
   merge_group:
@@ -225,13 +274,16 @@ In the repository's Otterdog `rulesets`, enable the queue with
 QNX `Bazel` check emitted by the caller for merge groups. See the
 [Otterdog ruleset fields](https://otterdog.readthedocs.io/en/latest/reference/organization/repository/ruleset/)
 for these settings. A failed check blocks the queued change. Use the merge-group
-check for queue validation; the `pull_request_target` check does not test the
-queue's combined revision.
+check for queue validation; PR checks do not test the queue's combined revision.
 
 ## Replace an existing `qnx-build.yml` call
 
 Enable `setup-qnx-sdp: true` and translate the existing call as follows. Keep
 the protected `workflow-approval` environment and explicitly forward secrets.
+Add the `pull_request` trigger, the event condition and the event-scoped
+concurrency group from [Call the workflow](#call-the-workflow), so internal PRs
+no longer use `pull_request_target`. Without the event in the concurrency group,
+the skipped run of one event can cancel the run of the other.
 
 | Existing QNX call | Shared Bazel call |
 | --- | --- |
