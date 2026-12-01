@@ -80,6 +80,10 @@ on:
         description: Install qemu-system and qemu-utils and enable KVM access; the module's Bazel targets start the VM
         type: boolean
         default: false
+      allow-unprivileged-userns:
+        description: Allow unprivileged user namespaces for all processes, for tools that create them outside Bazel's sandbox
+        type: boolean
+        default: false
 
       runner-labels:
         description: Optional JSON runner label or array, overriding repository runner variables
@@ -339,6 +343,24 @@ jobs:
       - name: Setup QEMU
         if: ${{ inputs.setup-qemu }}
         uses: $/.github/actions/_setup-qemu
+
+      # Ubuntu restricts unprivileged user namespaces through AppArmor. The sandbox
+      # step exempts only Bazel's linux-sandbox; this lifts the restriction for
+      # every process on the runner, such as bitbake isolating its tasks, before
+      # the first Bazel invocation. Like the other host setup, it is not reverted.
+      # The sysctl is the one os_images, itf and reference_integration run today.
+      # Runners that already allow namespaces, including containers with a
+      # read-only sysctl, are left unchanged. The final probe fails if they
+      # remain blocked.
+      - name: Allow unprivileged user namespaces
+        if: ${{ inputs.allow-unprivileged-userns }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! unshare --user --map-root-user true 2>/dev/null; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+            unshare --user --map-root-user true
+          fi
 
       # Use the selected workspace's lockfile and Bazel version for cache setup.
       # QNX SDK archives and extracted SDK files must stay out of Actions caches.
